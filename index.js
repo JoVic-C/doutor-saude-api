@@ -4,12 +4,16 @@ const realclinic = require("./src/services/realclinic");
 const maischat = require("./src/services/maischat");
 const { buscarTemplateOrientacao, buscarOrientacaoTexto } = require("./src/services/sheets");
 const scheduler = require("./src/scheduler");
+const { contextoRequisicao, registrarAcaoAgendamento } = require("./src/auditoria");
+const { montarUrlParams, montarUrlParamsAgendamento, validarLink } = require("./src/linkAcao");
 const {
   formatarParaRealclinic,
   formatarCelular,
   extrairDiaMes,
   handleError,
+  escaparHtml,
   paginaResposta,
+  paginaConfirmacaoAcao,
   dividirTexto,
 } = require("./src/helpers");
 
@@ -30,17 +34,6 @@ app.use((req, res, next) => {
   };
   next();
 });
-
-// ─── Helpers de Rotas ─────────────────────────────────────────────────────────
-
-// Como o template do WhatsApp já tem a URL base fixa, o parâmetro dinâmico só carrega
-// a query string. A ação (confirmar/cancelar) é diferenciada via &action=... e tratada
-// em GET /.
-function montarUrlParams(action, ag) {
-  const { Codigo, NomePaciente, NumeroTelefone, NomeProfissional, NomeProcedimento, Horario, DataAgendamento } = ag;
-  const { dia, mes } = extrairDiaMes(DataAgendamento);
-  return `?codigo=${Codigo}&celular=${NumeroTelefone}&nome=${encodeURIComponent(NomePaciente)}&data=${dia}/${mes}&horario=${encodeURIComponent(Horario)}&prof=${encodeURIComponent(NomeProfissional)}&proc=${encodeURIComponent(NomeProcedimento || "")}&action=${action}`;
-}
 
 // ─── Rotas: básicas ──────────────────────────────────────────────────────────
 
@@ -145,9 +138,11 @@ app.post("/agendamento/enviar-confirmacao", async (req, res) => {
   const codigo          = agendamento.IdAgendamento || "";
   const celularDestino  = formatarParaRealclinic(NumeroCelular);
 
-  const queryString = `?codigo=${codigo}&celular=${celularDestino}&nome=${encodeURIComponent(nomePaciente)}&data=${dia}/${mes}&horario=${encodeURIComponent(horario)}&prof=${encodeURIComponent(nomeProfissional)}&proc=${encodeURIComponent(nomeProc)}`;
-  const urlParams = `${queryString}&action=confirmar`;
-  const urlParamsCancelar = `${queryString}&action=cancelar`;
+  const dadosLink = {
+    codigo, celular: celularDestino, nome: nomePaciente, data: `${dia}/${mes}`, horario, prof: nomeProfissional, proc: nomeProc,
+  };
+  const urlParams = montarUrlParams("confirmar", dadosLink);
+  const urlParamsCancelar = montarUrlParams("cancelar", dadosLink);
 
   try {
     const response = await maischat.enviarConfirmacao(destination, {
@@ -203,8 +198,8 @@ app.post("/agendamento/enviar-confirmacoes", async (req, res) => {
 
       const destination  = formatarCelular(NumeroTelefone);
       const { dia, mes } = extrairDiaMes(DataAg || DataAgendamento);
-      const urlParams         = montarUrlParams("confirmar", { ...ag, DataAgendamento: DataAg || DataAgendamento });
-      const urlParamsCancelar = montarUrlParams("cancelar", { ...ag, DataAgendamento: DataAg || DataAgendamento });
+      const urlParams         = montarUrlParamsAgendamento("confirmar", ag, DataAg || DataAgendamento);
+      const urlParamsCancelar = montarUrlParamsAgendamento("cancelar", ag, DataAg || DataAgendamento);
 
       const resultado = await maischat.enviarConfirmacao(destination, {
         nomePaciente: NomePaciente,
@@ -350,7 +345,11 @@ app.post("/agendamento/confirmar-e-orientar", async (req, res) => {
 
   try {
     const destination = formatarCelular(celular);
-    const response = await maischat.enviarOrientacaoTemplate(destination, templateName);
+    const response = await maischat.enviarOrientacaoTemplate(destination, templateName, {
+      ...contextoRequisicao(req),
+      codigo,
+      procedimento: proc,
+    });
     return res.status(200).json({
       sucesso: true,
       mensagem: "Agendamento confirmado e orientação enviada!",
@@ -363,82 +362,146 @@ app.post("/agendamento/confirmar-e-orientar", async (req, res) => {
   }
 });
 
-// ─── Rotas: confirmação/cancelamento via botão (GET) ─────────────────────────
+// ─── Rotas: confirmação/cancelamento via botão do template ───────────────────
 
-async function handleConfirmar(req, res) {
-  const { codigo, celular, proc, nome, horario, prof, data } = req.query;
+// O GET apenas exibe uma página pedindo que a pessoa confirme a ação; a alteração no
+// agendamento só acontece no POST do formulário. Isso impede que robôs que abrem o link
+// (crawler do WhatsApp/Meta, antivírus, pré-carregamento) confirmem ou cancelem sozinhos.
 
-  if (!codigo || !celular) {
-    return res.send(paginaResposta("⚠️", "Dados inválidos", "Link de confirmação inválido. Entre em contato com a clínica.", "#f59e0b"));
-  }
+const COR_CONFIRMAR = "#0a6e4e";
+const COR_CANCELAR = "#c0392b";
+const COR_ALERTA = "#f59e0b";
 
-  try {
-    await realclinic.confirmarAgendamento(codigo);
-    console.log(`Agendamento ${codigo} confirmado!`);
-  } catch (e) {
-    console.log("Erro ao confirmar:", e.response?.data || e.message);
-  }
+function lerLink(req, actionDaRota) {
+  const { codigo, celular, nome, horario, prof, data, proc, sig } = req.query;
+  const action = actionDaRota || req.query.action;
+  return { codigo, celular, nome, horario, prof, data, proc, sig, action };
+}
 
+function descreverConsulta({ data, horario, prof }) {
+  const profissional = prof ? ` com <strong>${escaparHtml(prof)}</strong>` : "";
+  return `do dia <strong>${escaparHtml(data || "--")}</strong> às <strong>${escaparHtml(horario || "--")}</strong>${profissional}`;
+}
+
+function auditarLink(req, link, etapa, resultado, motivo) {
+  registrarAcaoAgendamento({
+    ...contextoRequisicao(req),
+    etapa,
+    action: link.action,
+    codigo: link.codigo,
+    celular: link.celular,
+    resultado,
+    ...(motivo ? { motivo } : {}),
+  });
+}
+
+function responderLinkInvalido(res) {
+  return res.status(400).send(paginaResposta("⚠️", "Link inválido", "Este link não é válido. Entre em contato com a clínica.", COR_ALERTA));
+}
+
+function exibirPaginaAcao(actionDaRota) {
+  return (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const link = lerLink(req, actionDaRota);
+
+    if (!actionDaRota && !link.action) {
+      return res.send(paginaResposta("⚠️", "Página não encontrada", "Acesse esta página apenas pelo link recebido no WhatsApp.", COR_ALERTA));
+    }
+
+    const validacao = validarLink(link);
+    if (!validacao.ok) {
+      auditarLink(req, link, "pagina", "rejeitado", validacao.motivo);
+      return responderLinkInvalido(res);
+    }
+    auditarLink(req, link, "pagina", "exibida", validacao.semAssinatura ? "sem_assinatura" : undefined);
+
+    const saudacao = `Olá, ${escaparHtml(link.nome || "paciente")}!`;
+    if (link.action === "confirmar") {
+      return res.send(paginaConfirmacaoAcao("🗓️", "Confirmar consulta", `${saudacao} Deseja confirmar sua consulta ${descreverConsulta(link)}?`, COR_CONFIRMAR, "Sim, confirmar consulta"));
+    }
+    return res.send(paginaConfirmacaoAcao("⚠️", "Cancelar consulta", `${saudacao} Deseja realmente cancelar sua consulta ${descreverConsulta(link)}?`, COR_CANCELAR, "Sim, cancelar consulta"));
+  };
+}
+
+async function enviarOrientacaoAposConfirmar(req, link) {
   let texto = null;
   try {
-    texto = await buscarOrientacaoTexto(null, proc);
+    texto = await buscarOrientacaoTexto(null, link.proc);
   } catch (e) {
     console.log("Erro ao buscar texto da orientação:", e.message);
+    return false;
   }
-
-  if (texto) {
-    try {
-      const destination = formatarCelular(celular);
-      const partes = dividirTexto(texto);
-      await maischat.enviarOrientacaoComTexto(destination, partes);
-      console.log(`Orientação enviada para ${destination} (${texto.length} chars em 3 partes).`);
-    } catch (e) {
-      console.log("Erro ao enviar orientação:", e.response?.data || e.message);
-    }
-  } else {
-    console.log(`Sem orientação cadastrada na planilha para: ${proc}`);
+  if (!texto) {
+    console.log(`Sem orientação cadastrada na planilha para: ${link.proc}`);
+    return false;
   }
-
-  return res.send(paginaResposta("✅", "Consulta confirmada!", `Olá, ${nome || "paciente"}! Sua consulta do dia <strong>${data || "--"}</strong> às <strong>${horario || "--"}</strong> com <strong>${prof || "--"}</strong> foi confirmada.<br><br>As orientações foram enviadas para o seu WhatsApp.`, "#0a6e4e"));
-}
-
-async function handleCancelar(req, res) {
-  const { codigo, nome, horario, prof, data } = req.query;
-  console.log(`Cancelamento — Código: ${codigo} | Paciente: ${nome}`);
-
   try {
-    await realclinic.cancelarAgendamento(codigo);
-    console.log(`Agendamento ${codigo} cancelado!`);
+    await maischat.enviarOrientacaoComTexto(formatarCelular(link.celular), dividirTexto(texto), {
+      ...contextoRequisicao(req),
+      codigo: link.codigo,
+      procedimento: link.proc,
+    });
+    return true;
   } catch (e) {
-    console.log("Erro ao cancelar:", e.response?.data || e.message);
+    console.log("Erro ao enviar orientação:", e.response?.data || e.message);
+    return false;
   }
+}
 
-  return res.send(paginaResposta("❌", "Consulta cancelada.", `Sua consulta do dia <strong>${data || "--"}</strong> às <strong>${horario || "--"}</strong> foi cancelada.<br><br>Entre em contato para reagendar.`, "#c0392b"));
+async function confirmarViaLink(req, res, link) {
+  try {
+    await realclinic.confirmarAgendamento(link.codigo);
+  } catch (e) {
+    auditarLink(req, link, "acao", "erro", e.response?.status ? `realclinic_${e.response.status}` : e.message);
+    return res.status(502).send(paginaResposta("⚠️", "Não foi possível confirmar", "Tivemos um problema ao confirmar sua consulta. Por favor, entre em contato com a clínica.", COR_ALERTA));
+  }
+  auditarLink(req, link, "acao", "confirmado");
+
+  const orientacaoEnviada = await enviarOrientacaoAposConfirmar(req, link);
+  const complemento = orientacaoEnviada ? "<br><br>As orientações foram enviadas para o seu WhatsApp." : "";
+  return res.send(paginaResposta("✅", "Consulta confirmada!", `Olá, ${escaparHtml(link.nome || "paciente")}! Sua consulta ${descreverConsulta(link)} foi confirmada.${complemento}`, COR_CONFIRMAR));
+}
+
+async function cancelarViaLink(req, res, link) {
+  try {
+    await realclinic.cancelarAgendamento(link.codigo);
+  } catch (e) {
+    auditarLink(req, link, "acao", "erro", e.response?.status ? `realclinic_${e.response.status}` : e.message);
+    return res.status(502).send(paginaResposta("⚠️", "Não foi possível cancelar", "Tivemos um problema ao cancelar sua consulta. Por favor, entre em contato com a clínica.", COR_ALERTA));
+  }
+  auditarLink(req, link, "acao", "cancelado");
+  return res.send(paginaResposta("❌", "Consulta cancelada.", `Sua consulta ${descreverConsulta(link)} foi cancelada.<br><br>Entre em contato para reagendar.`, COR_CANCELAR));
+}
+
+function executarAcao(actionDaRota) {
+  return async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    const link = lerLink(req, actionDaRota);
+    const validacao = validarLink(link);
+    if (!validacao.ok) {
+      auditarLink(req, link, "acao", "rejeitado", validacao.motivo);
+      return responderLinkInvalido(res);
+    }
+    if (link.action === "confirmar") return confirmarViaLink(req, res, link);
+    return cancelarViaLink(req, res, link);
+  };
 }
 
 /**
- * GET /confirmar
- * Chamado pelo botão do template. Confirma + envia orientação.
+ * GET /confirmar | /cancelar | /?action=confirmar|cancelar
+ * Aberto pelo botão do template. Só exibe a página de confirmação da ação (não altera nada).
  */
-app.get("/confirmar", handleConfirmar);
+app.get("/confirmar", exibirPaginaAcao("confirmar"));
+app.get("/cancelar", exibirPaginaAcao("cancelar"));
+app.get("/", exibirPaginaAcao(null));
 
 /**
- * GET /cancelar
- * Chamado pelo botão cancelar do template.
+ * POST /confirmar | /cancelar | /?action=confirmar|cancelar
+ * Enviado pelo formulário da página acima. Valida a assinatura do link e executa a ação.
  */
-app.get("/cancelar", handleCancelar);
-
-/**
- * GET /
- * Fallback usado quando o template do WhatsApp aponta para a URL raiz.
- * O parâmetro ?action=confirmar|cancelar decide o que fazer.
- */
-app.get("/", async (req, res) => {
-  const { action } = req.query;
-  if (action === "confirmar") return handleConfirmar(req, res);
-  if (action === "cancelar")  return handleCancelar(req, res);
-  return res.send(paginaResposta("⚠️", "Página não encontrada", "Acesse esta página apenas pelo link recebido no WhatsApp.", "#f59e0b"));
-});
+app.post("/confirmar", executarAcao("confirmar"));
+app.post("/cancelar", executarAcao("cancelar"));
+app.post("/", executarAcao(null));
 
 // ─── Rotas: orientação ───────────────────────────────────────────────────────
 
@@ -463,7 +526,11 @@ app.post("/orientacao/enviar", async (req, res) => {
 
   try {
     const destination = formatarCelular(celular);
-    const response = await maischat.enviarOrientacaoTemplate(destination, templateName);
+    const response = await maischat.enviarOrientacaoTemplate(destination, templateName, {
+      ...contextoRequisicao(req),
+      procedimento: proc,
+      idProcedimento: idProc,
+    });
     return res.status(200).json({ sucesso: true, mensagem: "Orientação enviada!", destination, templateName, msgId: response.data?.data?.msgId });
   } catch (error) {
     console.log("Erro completo MaisChat:", JSON.stringify(error.response?.data, null, 2));
@@ -498,7 +565,11 @@ app.post("/orientacao/enviar-texto", async (req, res) => {
 
   try {
     const destination = formatarCelular(celular);
-    const response = await maischat.enviarOrientacaoComTexto(destination, partes);
+    const response = await maischat.enviarOrientacaoComTexto(destination, partes, {
+      ...contextoRequisicao(req),
+      procedimento: proc,
+      idProcedimento: idProc,
+    });
     return res.status(200).json({
       sucesso: true,
       mensagem: "Orientação enviada!",
@@ -564,7 +635,11 @@ app.post("/orientacao/enviar-lote", async (req, res) => {
     try {
       const destination = formatarCelular(NumeroTelefone);
       const partes = dividirTexto(texto);
-      const resultado = await maischat.enviarOrientacaoComTexto(destination, partes);
+      const resultado = await maischat.enviarOrientacaoComTexto(destination, partes, {
+        ...contextoRequisicao(req),
+        codigo: Codigo,
+        procedimento: NomeProcedimento,
+      });
       if (resultado?.data?.data?.status === false) {
         falhas.push({ Codigo, NomePaciente, motivo: resultado.data.data.message });
       } else {
@@ -649,7 +724,11 @@ app.post("/orientacao/enviar-lote-confirmados", async (req, res) => {
     try {
       const destination = formatarCelular(NumeroTelefone);
       const partes = dividirTexto(texto);
-      const resultado = await maischat.enviarOrientacaoComTexto(destination, partes);
+      const resultado = await maischat.enviarOrientacaoComTexto(destination, partes, {
+        ...contextoRequisicao(req),
+        codigo: Codigo,
+        procedimento: NomeProcedimento,
+      });
       if (resultado?.data?.data?.status === false) {
         falhas.push({ Codigo, NomePaciente, motivo: resultado.data.data.message });
       } else {

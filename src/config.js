@@ -31,6 +31,11 @@ module.exports = {
     language: process.env.TEMPLATE_LANGUAGE || "pt_BR",
   },
 
+  links: {
+    secret: process.env.LINK_SECRET,
+    aceitarSemAssinatura: process.env.LINK_ACEITAR_SEM_ASSINATURA === "true",
+  },
+
   sheet: {
     id: process.env.SHEET_ID,
   },

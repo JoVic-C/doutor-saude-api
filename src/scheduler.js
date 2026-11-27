@@ -3,15 +3,7 @@ const config = require("./config");
 const realclinic = require("./services/realclinic");
 const maischat = require("./services/maischat");
 const { formatarCelular, extrairDiaMes } = require("./helpers");
-
-// Como o template do WhatsApp já tem a URL base fixa, o parâmetro dinâmico só carrega
-// a query string. A ação (confirmar/cancelar) é diferenciada via &action=... e tratada
-// em GET /.
-function montarUrlParams(action, ag, DataAgendamento) {
-  const { Codigo, NomePaciente, NumeroTelefone, NomeProfissional, NomeProcedimento, Horario } = ag;
-  const { dia, mes } = extrairDiaMes(DataAgendamento);
-  return `?codigo=${Codigo}&celular=${NumeroTelefone}&nome=${encodeURIComponent(NomePaciente)}&data=${dia}/${mes}&horario=${encodeURIComponent(Horario)}&prof=${encodeURIComponent(NomeProfissional)}&proc=${encodeURIComponent(NomeProcedimento || "")}&action=${action}`;
-}
+const { montarUrlParamsAgendamento } = require("./linkAcao");
 
 // Calcula "hoje + offsetDias" no fuso configurado e devolve no formato ISO usado pela Realclinic.
 function calcularDataAlvo(offsetDias) {
@@ -63,8 +55,8 @@ async function executarConfirmacoes() {
     try {
       const destination = formatarCelular(NumeroTelefone);
       const { dia, mes } = extrairDiaMes(DataAg || DataAgendamento);
-      const urlParams = montarUrlParams("confirmar", ag, DataAg || DataAgendamento);
-      const urlParamsCancelar = montarUrlParams("cancelar", ag, DataAg || DataAgendamento);
+      const urlParams = montarUrlParamsAgendamento("confirmar", ag, DataAg || DataAgendamento);
+      const urlParamsCancelar = montarUrlParamsAgendamento("cancelar", ag, DataAg || DataAgendamento);
 
       const resultado = await maischat.enviarConfirmacao(destination, {
         nomePaciente: NomePaciente,

@@ -1,5 +1,6 @@
 const axios = require("axios");
 const config = require("../config");
+const { registrarOrientacao } = require("../auditoria");
 
 async function enviarTemplate(payload) {
   return axios.post(
@@ -47,32 +48,50 @@ async function enviarConfirmacao(destination, { nomePaciente, dia, mes, horario,
   });
 }
 
-async function enviarOrientacaoTemplate(destination, templateName) {
-  return enviarTemplate({
-    ...payloadBase(destination),
-    template: {
-      name: templateName,
-      language: config.templates.language,
-      components: [],
-    },
-  });
+// `auditoria` descreve quem originou o disparo (ver src/auditoria.js). Todo envio de
+// orientação passa por aqui, então o registro na trilha nunca deixa de ser gravado.
+async function enviarOrientacaoTemplate(destination, templateName, auditoria = {}) {
+  try {
+    const resultado = await enviarTemplate({
+      ...payloadBase(destination),
+      template: {
+        name: templateName,
+        language: config.templates.language,
+        components: [],
+      },
+    });
+    registrarOrientacao({ ...auditoria, destination, template: templateName, resultado });
+    return resultado;
+  } catch (erro) {
+    registrarOrientacao({ ...auditoria, destination, template: templateName, erro });
+    throw erro;
+  }
 }
 
 // Envia o template único de orientação (config.templates.orientacao) com o texto da
-// planilha dividido em 3 variáveis de body — formato esperado pelo template
-// confirmacao_e_orientacao_v2.
-async function enviarOrientacaoComTexto(destination, partes) {
-  return enviarTemplate({
-    ...payloadBase(destination),
-    template: {
-      name: config.templates.orientacao,
-      language: config.templates.language,
-      components: [{
-        type: "body",
-        parameters: partes.map((p) => ({ type: "text", text: p })),
-      }],
-    },
-  });
+// planilha dividido nas variáveis de body do template.
+// `auditoria` descreve quem originou o disparo (ver src/auditoria.js).
+async function enviarOrientacaoComTexto(destination, partes, auditoria = {}) {
+  const template = config.templates.orientacao;
+  const tamanhoTexto = partes.reduce((total, parte) => total + parte.trim().length, 0);
+  try {
+    const resultado = await enviarTemplate({
+      ...payloadBase(destination),
+      template: {
+        name: template,
+        language: config.templates.language,
+        components: [{
+          type: "body",
+          parameters: partes.map((p) => ({ type: "text", text: p })),
+        }],
+      },
+    });
+    registrarOrientacao({ ...auditoria, destination, template, tamanhoTexto, resultado });
+    return resultado;
+  } catch (erro) {
+    registrarOrientacao({ ...auditoria, destination, template, tamanhoTexto, erro });
+    throw erro;
+  }
 }
 
 async function enviarLembrete(destination, { nomePaciente, dataFormatada, horario, nomeProfissional }) {

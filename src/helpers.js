@@ -39,8 +39,22 @@ function handleError(error, res) {
   return res.status(500).json({ sucesso: false, mensagem: "Erro de conexão.", detalhe: error.message });
 }
 
-function paginaResposta(icone, titulo, mensagem, cor) {
-  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/><title>Clínica Doutor Saúde</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f0f4f8;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}.card{background:white;border-radius:16px;padding:40px 28px;max-width:400px;width:100%;box-shadow:0 4px 24px rgba(0,0,0,0.08);text-align:center}.icone{font-size:56px;margin-bottom:16px}h1{font-size:22px;color:${cor};margin-bottom:12px}p{font-size:15px;color:#555;line-height:1.6}.logo{font-size:13px;color:#aaa;margin-top:24px}</style></head><body><div class="card"><div class="icone">${icone}</div><h1>${titulo}</h1><p>${mensagem}</p><div class="logo">Clínica Doutor Saúde</div></div></body></html>`;
+function escaparHtml(valor) {
+  return String(valor ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[c]);
+}
+
+// `mensagem` e `conteudoExtra` são HTML: dados vindos do usuário devem passar por escaparHtml antes.
+function paginaResposta(icone, titulo, mensagem, cor, conteudoExtra = "") {
+  return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/><meta name="robots" content="noindex,nofollow"/><title>Clínica Doutor Saúde</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f0f4f8;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}.card{background:white;border-radius:16px;padding:40px 28px;max-width:400px;width:100%;box-shadow:0 4px 24px rgba(0,0,0,0.08);text-align:center}.icone{font-size:56px;margin-bottom:16px}h1{font-size:22px;color:${cor};margin-bottom:12px}p{font-size:15px;color:#555;line-height:1.6}form{margin-top:24px}button{width:100%;border:0;border-radius:10px;padding:14px 16px;font-size:16px;font-weight:600;color:white;background:${cor};cursor:pointer;transition:opacity .15s ease,transform .15s ease}button:hover{opacity:.92}button:active{transform:scale(.98)}button:disabled{opacity:.6;cursor:progress}.logo{font-size:13px;color:#aaa;margin-top:24px}</style></head><body><div class="card"><div class="icone">${icone}</div><h1>${titulo}</h1><p>${mensagem}</p>${conteudoExtra}<div class="logo">Clínica Doutor Saúde</div></div></body></html>`;
+}
+
+// Página intermediária do link: só altera o agendamento quando a pessoa envia o formulário
+// (POST para a mesma URL). Robôs que abrem o link (preview/antivírus) fazem apenas GET.
+function paginaConfirmacaoAcao(icone, titulo, mensagem, cor, textoBotao) {
+  const form = `<form method="POST" onsubmit="var b=this.querySelector('button');b.disabled=true;b.textContent='Processando...';"><button type="submit">${escaparHtml(textoBotao)}</button></form>`;
+  return paginaResposta(icone, titulo, mensagem, cor, form);
 }
 
 // Corta o texto no último ponto/espaço antes do limite (Meta exige até 1024 chars por variável)
@@ -74,4 +88,13 @@ function dividirTexto(texto, n = 6) {
   return partes;
 }
 
-module.exports = { formatarParaRealclinic, formatarCelular, extrairDiaMes, handleError, paginaResposta, dividirTexto };
+module.exports = {
+  formatarParaRealclinic,
+  formatarCelular,
+  extrairDiaMes,
+  handleError,
+  escaparHtml,
+  paginaResposta,
+  paginaConfirmacaoAcao,
+  dividirTexto,
+};
